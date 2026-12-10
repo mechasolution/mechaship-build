@@ -17,13 +17,15 @@ set_os_release_value() {
 }
 
 mechaship_pretty_name="MechaShip OS with Ubuntu 24.04.4 LTS"
-armbian_pretty_name="$(grep -E '^ARMBIAN_PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d= -f2- || true)"
-
-if [[ -z "${armbian_pretty_name}" && -f /etc/armbian-release ]]; then
-	# shellcheck disable=SC1091
-	source /etc/armbian-release
-	armbian_pretty_name="\"${VENDOR:-Armbian} ${VERSION:-unknown} ${DISTRIBUTION_CODENAME:-noble}\""
-fi
+# The cached Armbian base-files package may have been built for another
+# MechaShip variant. Use the actual image release metadata instead.
+armbian_pretty_name="$(
+	if [[ -f /etc/armbian-release ]]; then
+		# shellcheck disable=SC1091
+		source /etc/armbian-release
+	fi
+	printf '"mechaship_%s %s %s"' "${MECHASHIP_VARIANT}" "${VERSION:-unknown}" "${RELEASE:-noble}"
+)"
 
 set_os_release_value "PRETTY_NAME" "\"${mechaship_pretty_name}\""
 set_os_release_value "NAME" "\"Ubuntu\""
@@ -49,6 +51,18 @@ DISTRIB_RELEASE=24.04
 DISTRIB_CODENAME=noble
 DISTRIB_DESCRIPTION="${mechaship_pretty_name}"
 EOF
+
+# Ubuntu's tzdata reconfiguration can preserve a cached UTC /etc/localtime
+# even when Armbian wrote Asia/Seoul to /etc/timezone. Keep them consistent.
+ln -snf /usr/share/zoneinfo/Asia/Seoul /etc/localtime
+printf '%s\n' Asia/Seoul > /etc/timezone
+
+if [[ "${MECHASHIP_VARIANT}" == v26.09b ]]; then
+	# The C920 (046d:08e5) can disconnect during USB runtime resume on
+	# vendor 6.1.75. Use its existing ALSA flags (skip sample-rate readback
+	# and disable autosuspend) without rebuilding the validated kernel.
+	python3 "${MECHASHIP_OVERLAY}/scripts/camera-bootargs.py" /boot/armbianEnv.txt
+fi
 
 case "${BOARD:-}" in
 	rock-5a)

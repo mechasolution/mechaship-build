@@ -28,7 +28,8 @@ usage() {
 	cat <<'USAGE'
 Usage: mechaship-rock5c-selftest [--strict]
 
-Validates the Rock 5C board identity, SD GPT integrity, boot DTB, AIC8800
+Validates the Rock 5C board identity, SD GPT integrity, kernel package holds,
+the actual boot DTB and fan patch, AIC8800
 Wi-Fi, fan thermal policy, MechaShip services, ROS workspaces, and attached
 MechaShip devices.
 
@@ -75,18 +76,6 @@ read_dt_string() {
 	tr -d '\0' < "${path}"
 }
 
-find_rock5c_dtb() {
-	local kernel_dtb
-
-	kernel_dtb="/boot/dtb-$(uname -r)/rockchip/rk3588s-rock-5c.dtb"
-	if [[ -f "${kernel_dtb}" ]]; then
-		printf '%s\n' "${kernel_dtb}"
-		return 0
-	fi
-
-	find /boot -type f -path '*/rockchip/rk3588s-rock-5c.dtb' -print -quit 2>/dev/null
-}
-
 check_board() {
 	local model compatible
 
@@ -104,6 +93,132 @@ check_board() {
 		pass "architecture is aarch64"
 	else
 		fail "expected aarch64, got $(uname -m)"
+	fi
+
+	if grep -Eq '^VENDOR="?mechaship_v26\.09b"?$' /etc/armbian-release &&
+		grep -Eq '^ARMBIAN_PRETTY_NAME="mechaship_v26\.09b ' /etc/os-release; then
+		pass 'MechaShip v26.09b release identifiers agree'
+	else
+		fail 'MechaShip v26.09b release identifiers are missing or inconsistent'
+	fi
+
+	if [[ "$(cat /etc/timezone 2>/dev/null)" == Asia/Seoul &&
+		"$(readlink -f /etc/localtime)" == /usr/share/zoneinfo/Asia/Seoul ]]; then
+		pass 'configured timezone is Asia/Seoul'
+	else
+		fail 'timezone is not consistently configured as Asia/Seoul'
+	fi
+}
+
+check_kernel() {
+	local kernel package holds status boot_image boot_dtb
+	local -a packages=(
+		linux-image-vendor-rk35xx
+		linux-dtb-vendor-rk35xx
+		linux-headers-vendor-rk35xx
+		linux-u-boot-rock-5c-vendor
+		armbian-bsp-cli-rock-5c-vendor
+		armbian-firmware
+		base-files
+		aic8800-usb-dkms
+		aic8800-firmware
+	)
+
+	section 'kernel and upgrade protection'
+	kernel="$(uname -r)"
+	boot_image="$(readlink -f /boot/Image 2>/dev/null || true)"
+	boot_dtb="$(readlink -f /boot/dtb 2>/dev/null || true)"
+	if [[ "${boot_image}" == "/boot/vmlinuz-${kernel}" && "${boot_dtb}" == "/boot/dtb-${kernel}" ]]; then
+		pass "running kernel matches the boot image and DTB (${kernel})"
+	else
+		fail "running kernel ${kernel} differs from boot targets (Image=${boot_image}, dtb=${boot_dtb})"
+	fi
+
+	holds="$(apt-mark showhold 2>/dev/null || true)"
+	for package in "${packages[@]}"; do
+		status="$(dpkg-query -W -f='${db:Status-Status}' "${package}" 2>/dev/null || true)"
+		if [[ "${status}" != installed ]]; then
+			fail "required board package is not installed: ${package}"
+		elif grep -Fxq "${package}" <<<"${holds}"; then
+			pass "board package is held: ${package}"
+		else
+			fail "apt upgrade can replace unheld board package: ${package}"
+		fi
+	done
+}
+
+check_camera_args() {
+	local label="$1" args="$2" expected key token matches valid
+	local -a words
+	read -ra words <<<"${args}"
+	for expected in snd_usb_audio.vid=0x046d snd_usb_audio.pid=0x08e5 snd_usb_audio.quirk_flags=8193; do
+		key="${expected%%=*}"
+		matches=0
+		valid=0
+		for token in "${words[@]}"; do
+			if [[ "${token}" == "${key}="* ]]; then
+				matches=$((matches + 1))
+				[[ "${token}" != "${expected}" ]] || valid=$((valid + 1))
+			fi
+		done
+		if [[ "${matches}" != 1 || "${valid}" != 1 ]]; then
+			fail "${label}: expected exactly one ${expected}"
+			return
+		fi
+	done
+	pass "${label}: C920 USB audio quirk parameters are correct"
+}
+
+check_camera_bootargs() {
+	local parameter expected actual
+	section 'C920 camera boot protection'
+	if [[ "$(grep -c '^extraargs=' /boot/armbianEnv.txt 2>/dev/null || true)" == 1 ]]; then
+		check_camera_args 'boot configuration' "$(sed -n 's/^extraargs=//p' /boot/armbianEnv.txt)"
+	else
+		fail 'boot configuration must contain one extraargs entry'
+	fi
+	check_camera_args 'running kernel command line' "$(cat /proc/cmdline)"
+	for parameter in vid pid quirk_flags; do
+		case "${parameter}" in
+			vid) expected=1133 ;;
+			pid) expected=2277 ;;
+			quirk_flags) expected=8193 ;;
+		esac
+		actual="$(cut -d, -f1 "/sys/module/snd_usb_audio/parameters/${parameter}" 2>/dev/null || true)"
+		if [[ "${actual}" == "${expected}" ]]; then
+			pass "active ALSA ${parameter}=${actual}"
+		else
+			fail "active ALSA ${parameter} must be ${expected}, got ${actual:-unavailable}"
+		fi
+	done
+}
+
+check_fan_dtb() {
+	local dtb="$1" label="${2:-boot DTB}" pwm pin pwm_phandle pin_phandle
+	local levels pwms status pinctrl
+
+	if ! has_command fdtget; then
+		fail 'fdtget is missing; cannot validate the MechaShip fan patch'
+		return
+	fi
+	pwm="$(fdtget "${dtb}" /__symbols__ pwm15 2>/dev/null || true)"
+	pin="$(fdtget "${dtb}" /__symbols__ pwm15m3_pins 2>/dev/null || true)"
+	if [[ -z "${pwm}" || -z "${pin}" ]]; then
+		fail "${label} is missing PWM15 or PWM15 M3 pin symbols"
+		return
+	fi
+
+	levels="$(fdtget -t u "${dtb}" /pwm-fan cooling-levels 2>/dev/null || true)"
+	pwms="$(fdtget -t u "${dtb}" /pwm-fan pwms 2>/dev/null || true)"
+	pwm_phandle="$(fdtget -t u "${dtb}" "${pwm}" phandle 2>/dev/null || true)"
+	pin_phandle="$(fdtget -t u "${dtb}" "${pin}" phandle 2>/dev/null || true)"
+	status="$(fdtget "${dtb}" "${pwm}" status 2>/dev/null || true)"
+	pinctrl="$(fdtget -t u "${dtb}" "${pwm}" pinctrl-0 2>/dev/null || true)"
+	if [[ "${levels}" == '0 50 101 152 204 255' && -n "${pwm_phandle}" && -n "${pin_phandle}" &&
+		"${pwms}" == "${pwm_phandle} 0 10000 0" && "${status}" == okay && "${pinctrl}" == "${pin_phandle}" ]]; then
+		pass "${label} has the MechaShip PWM15 M3 fan patch (100 kHz, six levels)"
+	else
+		fail "${label} fan patch missing or incorrect (levels=${levels}, pwms=${pwms}, PWM15 status=${status}, pinctrl=${pinctrl})"
 	fi
 }
 
@@ -134,23 +249,29 @@ check_storage() {
 }
 
 check_fan() {
-	local dtb thermal_found=no type state max_state temp raw_temp
+	local dtb thermal_found=no type state max_state temp raw_temp zone device live_levels
 
 	section 'cooling fan and thermal policy'
-	dtb="$(find_rock5c_dtb)"
-	if [[ -n "${dtb}" ]]; then
+	# /boot/dtb is the bootloader's actual DTB target, not necessarily the
+	# directory matching uname -r while a pending kernel update is installed.
+	dtb=/boot/dtb/rockchip/rk3588s-rock-5c.dtb
+	if [[ -f "${dtb}" ]]; then
 		pass "Rock 5C boot DTB present: ${dtb}"
 	else
 		fail 'rk3588s-rock-5c.dtb is missing under /boot'
 		return
 	fi
 
-	# Do not use grep -q here: with pipefail it can close the pipe early and
-	# make strings report SIGPIPE, producing a false failure.
-	if has_command strings && strings "${dtb}" 2>/dev/null | grep -Fx 'pwm-fan' >/dev/null; then
-		pass 'DTB contains the pwm-fan node'
+	check_fan_dtb "${dtb}"
+	if [[ -r /sys/firmware/fdt ]]; then
+		check_fan_dtb /sys/firmware/fdt 'running device tree'
 	else
-		fail 'DTB does not expose a pwm-fan node'
+		live_levels="$(od -An -tu4 --endian=big /proc/device-tree/pwm-fan/cooling-levels 2>/dev/null | xargs)"
+		if [[ "${live_levels}" == '0 50 101 152 204 255' ]]; then
+			observe 'running device tree has the patched fan levels; run as root to verify the PWM pin routing'
+		else
+			fail "running device tree fan levels differ from the patched DTB: ${live_levels:-unavailable}"
+		fi
 	fi
 
 	for device in /sys/class/thermal/cooling_device*; do
@@ -159,7 +280,11 @@ check_fan() {
 		if [[ "${type}" == *'pwm-fan'* ]]; then
 			state="$(cat "${device}/cur_state" 2>/dev/null || printf '?')"
 			max_state="$(cat "${device}/max_state" 2>/dev/null || printf '?')"
-			pass "thermal ${type}: current state=${state}, maximum state=${max_state}"
+			if [[ "${max_state}" == 5 && "${state}" =~ ^[0-5]$ ]]; then
+				pass "thermal ${type}: current state=${state}, maximum state=${max_state}"
+			else
+				fail "unexpected fan cooling state: current=${state}, maximum=${max_state}"
+			fi
 			thermal_found=yes
 		fi
 	done
@@ -169,7 +294,7 @@ check_fan() {
 		[[ -r "${zone}/temp" ]] || continue
 		raw_temp="$(<"${zone}/temp")"
 		temp="$(awk -v value="${raw_temp}" 'BEGIN { printf "%.1f", value / 1000 }')"
-		printf 'INFO  %s: %s°C\n' "$(<"${zone}/type" 2>/dev/null || basename "${zone}")" "${temp}"
+		printf 'INFO  %s: %s°C\n' "$(cat "${zone}/type" 2>/dev/null || basename "${zone}")" "${temp}"
 	done
 }
 
@@ -197,10 +322,10 @@ check_wifi() {
 
 	if has_command nmcli; then
 		state="$(nmcli -g GENERAL.STATE device show wlan0 2>/dev/null || true)"
-		if [[ -n "${state}" ]]; then
+		if [[ "${state}" == 100* ]]; then
 			pass "NetworkManager wlan0 state: ${state}"
 		else
-			warn 'NetworkManager could not query wlan0'
+			observe "wlan0 is not connected (NetworkManager state: ${state:-unavailable})"
 		fi
 	fi
 
@@ -219,9 +344,16 @@ check_wifi() {
 }
 
 check_mechaship() {
-	local service target_home setup_file found_devices=0
+	local service target_home setup_file device target properties links failed_units
+	local -A seen_devices=()
 
 	section 'MechaShip runtime'
+	failed_units="$(systemctl --failed --plain --no-legend 2>/dev/null || true)"
+	if [[ -z "${failed_units}" ]]; then
+		pass 'no failed systemd units'
+	else
+		fail "failed systemd units: ${failed_units//$'\n'/; }"
+	fi
 	if [[ -f /etc/udev/rules.d/98-mechaship-v26.09b.rules ]]; then
 		pass 'v26.09b udev rules installed'
 	else
@@ -244,11 +376,38 @@ check_mechaship() {
 
 	for device in /dev/ttyUROS /dev/ttyMCU /dev/ttyGPS /dev/ttyLiDAR /dev/ttyIMU /dev/videoRGBCAMERA0; do
 		if [[ -e "${device}" ]]; then
-			pass "detected ${device} -> $(readlink -f "${device}")"
-			found_devices=$((found_devices + 1))
+			target="$(readlink -f "${device}")"
+			if [[ -n "${seen_devices[${target}]:-}" ]]; then
+				fail "${device} and ${seen_devices[${target}]} both resolve to ${target}"
+			else
+				seen_devices["${target}"]="${device}"
+				pass "detected ${device} -> ${target}"
+			fi
+		else
+			observe "peripheral not detected: ${device}"
 		fi
 	done
-	[[ "${found_devices}" -gt 0 ]] || observe 'no optional MechaShip peripheral is attached'
+
+	# A symlink can currently point to the correct GPS yet be claimed by other
+	# serial devices, making it unstable after a different USB plug order.
+	for device in /dev/ttyUSB*; do
+		[[ -c "${device}" ]] || continue
+		properties="$(udevadm info --query=property --name="${device}" 2>/dev/null || true)"
+		links="$(sed -n 's/^DEVLINKS=//p' <<<"${properties}")"
+		if [[ " ${links} " == *' /dev/ttyGPS '* ]] &&
+			{ ! grep -Fxq 'ID_VENDOR_ID=1a86' <<<"${properties}" ||
+			  ! grep -Fxq 'ID_MODEL_ID=7523' <<<"${properties}"; }; then
+			fail "non-GPS device ${device} claims /dev/ttyGPS in udev"
+		fi
+	done
+
+	for device in /dev/videoRGBCAMERA*; do
+		[[ -e "${device}" ]] || continue
+		properties="$(udevadm info --query=property --name="${device}" 2>/dev/null || true)"
+		if ! grep -Eq '^ID_V4L_CAPABILITIES=.*:capture:' <<<"${properties}"; then
+			fail "${device} is not a camera capture node"
+		fi
+	done
 
 	target_home="/home/${SUDO_USER:-${USER:-ubuntu}}"
 	[[ -d "${target_home}" ]] || target_home='/home/ubuntu'
@@ -264,29 +423,37 @@ check_mechaship() {
 	fi
 }
 
-while [[ $# -gt 0 ]]; do
-	case "$1" in
-		--strict)
-			strict=yes
-			;;
-		-h|--help)
-			usage
-			exit 0
-			;;
-		*)
-			printf 'Unknown option: %s\n' "$1" >&2
-			usage >&2
-			exit 2
-			;;
-	esac
-	shift
-done
+main() {
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+			--strict)
+				strict=yes
+				;;
+			-h|--help)
+				usage
+				return 0
+				;;
+			*)
+				printf 'Unknown option: %s\n' "$1" >&2
+				usage >&2
+				return 2
+				;;
+		esac
+		shift
+	done
 
-check_board
-check_storage
-check_fan
-check_wifi
-check_mechaship
+	check_board
+	check_kernel
+	check_camera_bootargs
+	check_storage
+	check_fan
+	check_wifi
+	check_mechaship
 
-printf '\nResult: %d failure(s), %d warning(s)\n' "${failures}" "${warnings}"
-[[ "${failures}" -eq 0 ]]
+	printf '\nResult: %d failure(s), %d warning(s)\n' "${failures}" "${warnings}"
+	[[ "${failures}" -eq 0 ]]
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+	main "$@"
+fi
