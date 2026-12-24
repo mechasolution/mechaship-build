@@ -115,8 +115,9 @@ suffix="$(LC_ALL=C tr -dc 'a-z0-9' < /dev/urandom | head -c 6)"
 hostname="${prefix}${suffix}"
 
 echo "${hostname}" > /etc/hostname
-hostname "${hostname}" || true
-hostnamectl set-hostname "${hostname}" || true
+# This service runs before D-Bus/hostnamed. Updating /etc/hostname and the
+# kernel hostname directly avoids a failing hostnamectl call on first boot.
+hostname "${hostname}"
 
 if command -v setcap >/dev/null 2>&1 && [[ -x /usr/bin/ping ]]; then
 	setcap cap_net_raw+ep /usr/bin/ping || true

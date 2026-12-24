@@ -3,7 +3,8 @@ KERNEL=="ttyACM*", ATTRS{interface}=="MechaShip Motherboard CDC", ATTRS{bInterfa
 KERNEL=="ttyACM*", ATTRS{interface}=="MechaShip Motherboard CDC", ATTRS{bInterfaceNumber}=="02", MODE="0666", GROUP="dialout", SYMLINK+="ttyMCU"
 
 # GNSS (GPS)
-KERNEL=="ttyUSB*", ATTRS{idVendor}=="1a86", MODE="0666", GROUP="dialout", SYMLINK+="ttyGPS"
+# Match the serial converter itself, not an ancestor CH340-vendor USB hub.
+SUBSYSTEM=="tty", KERNEL=="ttyUSB*", ENV{ID_VENDOR_ID}=="1a86", ENV{ID_MODEL_ID}=="7523", MODE="0666", GROUP="dialout", SYMLINK+="ttyGPS"
 
 # LiDAR
 KERNEL=="ttyUSB*", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", ATTRS{bcdDevice}=="0300", MODE="0666", GROUP="dialout", SUBSYSTEM=="tty", SYMLINK+="ttyLiDAR"
@@ -12,5 +13,6 @@ KERNEL=="ttyUSB*", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", ATTRS{bcdD
 KERNEL=="ttyUSB*", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", ATTRS{bcdDevice}=="0100", MODE="0666", GROUP="dialout", SUBSYSTEM=="tty", SYMLINK+="ttyIMU"
 
 # Camera
-KERNEL=="video*", ATTR{index}=="0", MODE="0666", SYMLINK+="videoRGBCAMERA0"
-KERNEL=="video*", ATTR{index}=="1", MODE="0666", SYMLINK+="videoRGBCAMERA1"
+# UVC cameras can expose a metadata-only video node; only name capture nodes.
+SUBSYSTEM=="video4linux", KERNEL=="video*", ENV{ID_V4L_CAPABILITIES}=="*:capture:*", ATTR{index}=="0", MODE="0666", SYMLINK+="videoRGBCAMERA0"
+SUBSYSTEM=="video4linux", KERNEL=="video*", ENV{ID_V4L_CAPABILITIES}=="*:capture:*", ATTR{index}=="1", MODE="0666", SYMLINK+="videoRGBCAMERA1"

@@ -46,6 +46,11 @@ function post_install_kernel_debs__install_aic8800_dkms_package() {
 	display_alert "Install aic8800 packages, will build kernel module in chroot" "${EXTENSION}" "info"
 	declare -ag if_error_find_files_sdcard=("/var/lib/dkms/aic8800*/*/build/*.log")
 	use_clean_environment="yes" chroot_sdcard_apt_get_install "/tmp/${aic8800_dkms_file_name} /tmp/aic8800-firmware_${latest_version}_all.deb"
+	# These packages are installed separately from Armbian's image artifacts,
+	# so BSPFREEZE does not hold them automatically.
+	if [[ "${BSPFREEZE:-no}" == yes ]]; then
+		use_clean_environment="yes" chroot_sdcard apt-mark hold "aic8800-${AIC8800_TYPE}-dkms" aic8800-firmware
+	fi
 	use_clean_environment="yes" chroot_sdcard "rm -f /tmp/aic8800*.deb"
 	use_clean_environment="yes" chroot_sdcard "mkdir -p /usr/lib/systemd/network/"
 	use_clean_environment="yes" chroot_sdcard 'cat <<- EOF > /usr/lib/systemd/network/50-radxa-aic8800.link
